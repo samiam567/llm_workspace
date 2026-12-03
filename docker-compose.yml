@@ -99,8 +99,8 @@ x-strata-unloader: &strata-unloader
 
 services:
   llamacpp:
-    # image: ghcr.io/ggml-org/llama.cpp:server-cuda
-    image: local/llama.cpp:server-cuda-inkling
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    # image: local/llama.cpp:server-cuda-inkling
     build:
       context: ./llamacpp-inkling
       dockerfile: Dockerfile
@@ -136,7 +136,7 @@ services:
       - "--metrics"
 
   strata:
-    image: ghcr.io/niko1221/strata:latest-cuda12
+    image: ghcr.io/niko1221/strata:latest-cuda13
     container_name: strata
     restart: unless-stopped
     stop_grace_period: 2m
@@ -145,7 +145,8 @@ services:
     environment:
       - PORT=11435
       - FAMILY=qwen
-      - MODEL=IQ2_XS          # or IQ3_XXS for 64 GB RAM
+      # - MODEL=IQ2_XS          # or IQ3_XXS for 64 GB RAM
+      - MODEL=IQ3_XXS
       - API_KEY=${STRATA_API_KEY:?Set STRATA_API_KEY in .env}
       - GPU_ROLES=0=main,1=helper
       - PARALLEL=1
@@ -170,48 +171,47 @@ services:
       - TARGET_URL=http://strata:11435
       - STRATA_API_KEY=${STRATA_API_KEY:?Set STRATA_API_KEY in .env}
 
-  # strata-inkling:
-  #   image: ghcr.io/niko1221/strata:latest-cuda12
-  #   container_name: strata-inkling
-  #   restart: unless-stopped
-  #   stop_grace_period: 2m
-  #   depends_on:
-  #     strata-unload:
-  #       condition: service_completed_successfully
-  #   ports:
-  #     - "127.0.0.1:11436:11436"
-  #   environment:
-  #     - PORT=11436
-  #     - PRESET=docker-inkling
-  #     - FAMILY=inkling-2-mini
-  #     # - MODEL=SQ-10             # 10.47 GB — fits in RTX 3060 12 GB VRAM
-  #     - MODEL=SQ-15           # 14.35 GB — spans RTX 3060 + GTX 1080
-  #     - CONTEXT=128000
-  #     # - CONTEXT=196608        # 192k fallback if VRAM/RAM gets tight
-  #     - PARALLEL=1
-  #     - KV=k8v4                 # or q4_0 for extra KV headroom
-  #     - VISION=off
-  #     - GPU_ROLES=0=main,1=helper
-  #     - API_KEY=${STRATA_API_KEY:?Set STRATA_API_KEY in .env}
-  #   volumes:
-  #     - strata-data:/data
-  #   deploy:
-  #     resources:
-  #       reservations:
-  #         devices:
-  #           - driver: nvidia
-  #             count: all
-  #             capabilities: [gpu]
+  strata-inkling:
+    image: ghcr.io/niko1221/strata:latest-cuda13
+    container_name: strata-inkling
+    restart: unless-stopped
+    stop_grace_period: 2m
+    depends_on:
+      strata-unload:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:11436:11436"
+    environment:
+      - PORT=11436
+      - PRESET=docker-inkling
+      - FAMILY=inkling-2-mini
+      - MODEL=SQ-10             # 10.47 GB — fits in RTX 3060 12 GB VRAM
+      # - MODEL=SQ-15           # 14.35 GB — spans 2xRTX 3060
+      - CONTEXT=128000
+      # - KV=k8v4                 # or q4_0 for extra KV headroom
+      - KV=q4_0
+      - VISION=on
+      - GPU_ROLES=0=main,1=helper
+      - API_KEY=${STRATA_API_KEY:?Set STRATA_API_KEY in .env}
+    volumes:
+      - strata-data:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
 
-  # strata-inkling-unload:
-  #   <<: *strata-unloader
-  #   container_name: strata-inkling-unload
-  #   depends_on:
-  #     strata-inkling:
-  #       condition: service_started
-  #   environment:
-  #     - TARGET_URL=http://strata-inkling:11436
-  #     - STRATA_API_KEY=${STRATA_API_KEY:?Set STRATA_API_KEY in .env}
+  strata-inkling-unload:
+    <<: *strata-unloader
+    container_name: strata-inkling-unload
+    depends_on:
+      strata-inkling:
+        condition: service_started
+    environment:
+      - TARGET_URL=http://strata-inkling:11436
+      - STRATA_API_KEY=${STRATA_API_KEY:?Set STRATA_API_KEY in .env}
 
   vram-router:
     image: python:3.12-slim
@@ -306,6 +306,33 @@ services:
       - "4000"
     networks:
       - default
+
+  # machine learning server for immich
+  immich-machine-learning:
+    container_name: immich_machine_learning
+    image: ghcr.io/immich-app/immich-machine-learning:v3-cuda
+    volumes:
+      - ./ml-cache:/cache
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      TZ: America/Indianapolis
+      NVIDIA_VISIBLE_DEVICES: "0"
+      CUDA_VISIBLE_DEVICES: "0"
+    ports:
+      - "3003:3003"
+    restart: always
+    healthcheck:
+      disable: false
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities:
+                - gpu
+                - compute
+
 
 volumes:
   open-webui_data:

@@ -1,0 +1,7 @@
+tailscale serve --https=6080 off
+tailscale serve --https=6082 off
+Get-NetTCPConnection -LocalPort 6080,6082 -ErrorAction SilentlyContinue
+
+tailscale serve --bg --https=6080 http://127.0.0.1:6080
+tailscale serve --bg --https=6082 http://127.0.0.1:6082
+tailscale serve status

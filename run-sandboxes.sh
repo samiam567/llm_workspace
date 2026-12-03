@@ -89,19 +89,68 @@ valid_mapping() {
     return 0
 }
 
-# Check whether a host IP and port appear in the port list.
-# sbx port list output is expected to include IP:PORT.
-port_is_published() {
-    local existing_ports="$1"
-    local mapping="$2"
+# Unpublish stale host bindings targeting a managed sandbox port when the
+# desired IP:HOST_PORT:SANDBOX_PORT differs from what is currently published.
+reconcile_sandbox_ports() {
+    local target_name="$1"
+    shift
+    local -a desired_mappings=("$@")
 
-    local ip host_port sandbox_port
-    IFS=':' read -r ip host_port sandbox_port <<< "$mapping"
+    local port_list_output
+    if ! port_list_output=$(sbx port ls "$target_name" 2>&1); then
+        warning "Could not list ports for $target_name before publishing; continuing."
+        return 0
+    fi
 
-    # Match the complete host binding, not just the port number.
-    grep -Eq \
-        "(^|[^0-9.])${ip//./\\.}:${host_port}([^0-9]|$)" \
-        <<< "$existing_ports"
+    # Extract IP:HOST_PORT:SANDBOX_PORT triples from sbx port ls output.
+    local -a existing_mappings=()
+    while IFS= read -r line; do
+        local m
+        while IFS= read -r m; do
+            [[ -n "$m" ]] && existing_mappings+=("$m")
+        done < <(
+            awk '
+                {
+                    for (i = 1; i <= NF; i++) {
+                        if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+:[0-9]+$/) {
+                            print $i
+                        }
+                    }
+                }
+            ' <<< "$line"
+        )
+
+        # Also handle tabular output like: 0.0.0.0  6080  6080  tcp4
+        awk '
+            NF >= 3 && $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
+                printf "%s:%s:%s\n", $1, $2, $3
+            }
+        ' <<< "$line"
+    done <<< "$port_list_output"
+
+    local existing desired
+    for existing in "${existing_mappings[@]}"; do
+        local ex_ip ex_host ex_sbx
+        IFS=':' read -r ex_ip ex_host ex_sbx <<< "$existing"
+
+        # Only manage ports targeting 8000 (OpenTerminal) or 6080 (noVNC).
+        if [[ "$ex_sbx" != "8000" && "$ex_sbx" != "6080" ]]; then
+            continue
+        fi
+
+        local matches_desired=false
+        for desired in "${desired_mappings[@]}"; do
+            if [[ "$existing" == "$desired" ]]; then
+                matches_desired=true
+                break
+            fi
+        done
+
+        if [[ "$matches_desired" == false ]]; then
+            warning "Unpublishing stale port mapping on $target_name: $existing"
+            sbx port unpublish "$target_name" "$existing" >/dev/null 2>&1 || true
+        fi
+    done
 }
 
 # Install TigerVNC (Xvnc) + XFCE + noVNC inside a sandbox using sudo/root.
@@ -207,14 +256,14 @@ gui_bindings_count=$(jq 'length' <<< "$gui_bindings")
 # Start Docker Compose
 # --------------------------------------------
 
-info "Starting Docker Compose..."
+# info "Starting Docker Compose..."
 
 cd "$SCRIPT_DIR" || fail "Unable to enter project directory."
 
-docker compose up -d ||
-    fail "Docker Compose failed."
+# docker compose up -d ||
+#     fail "Docker Compose failed."
 
-success "Docker Compose is running."
+# success "Docker Compose is running."
 
 # --------------------------------------------
 # Start tmux server
@@ -376,39 +425,7 @@ for sandbox in "${sandboxes[@]}"; do
     fi
 
     # ----------------------------------------
-    # Install GUI stack if enabled (new or existing)
-    # ----------------------------------------
-
-    if [[ "$gui_enabled" == "true" ]]; then
-        if ! sbx exec "$name" bash -c \
-            "command -v Xvnc >/dev/null 2>&1 && command -v vncpasswd >/dev/null 2>&1 && command -v websockify >/dev/null 2>&1 && command -v startxfce4 >/dev/null 2>&1"; then
-            warning "Installing GUI desktop and noVNC stack for $name..."
-            if ! install_gui_stack "$name"; then
-                error "GUI stack installation failed for $name."
-                continue
-            fi
-            success "GUI stack installed for $name."
-        else
-            info "GUI stack already installed for $name."
-        fi
-    fi
-
-    # ----------------------------------------
-    # Ensure OpenTerminal is installed
-    # ----------------------------------------
-
-    if ! sbx exec "$name" bash -c "command -v open-terminal >/dev/null 2>&1"; then
-        warning "Installing OpenTerminal for $name..."
-        if ! sbx exec "$name" bash -c \
-            "python3 -m pip install --upgrade open-terminal --break-system-packages"; then
-            error "OpenTerminal installation failed for $name."
-            continue
-        fi
-        success "OpenTerminal installed for $name."
-    fi
-
-    # ----------------------------------------
-    # Configure published ports
+    # Configure published ports before exec/run
     # ----------------------------------------
 
     # Always include the OpenTerminal mapping.
@@ -475,9 +492,7 @@ for sandbox in "${sandboxes[@]}"; do
         continue
     fi
 
-    # ----------------------------------------
-    # Apply port configuration (idempotent)
-    # ----------------------------------------
+    reconcile_sandbox_ports "$name" "${publish_ports[@]}"
 
     echo
     info "Applying port configuration to $name..."
@@ -515,6 +530,38 @@ for sandbox in "${sandboxes[@]}"; do
     fi
 
     success "Port configuration applied."
+
+    # ----------------------------------------
+    # Install GUI stack if enabled (new or existing)
+    # ----------------------------------------
+
+    if [[ "$gui_enabled" == "true" ]]; then
+        if ! sbx exec "$name" bash -c \
+            "command -v Xvnc >/dev/null 2>&1 && command -v vncpasswd >/dev/null 2>&1 && command -v websockify >/dev/null 2>&1 && command -v startxfce4 >/dev/null 2>&1"; then
+            warning "Installing GUI desktop and noVNC stack for $name..."
+            if ! install_gui_stack "$name"; then
+                error "GUI stack installation failed for $name."
+                continue
+            fi
+            success "GUI stack installed for $name."
+        else
+            info "GUI stack already installed for $name."
+        fi
+    fi
+
+    # ----------------------------------------
+    # Ensure OpenTerminal is installed
+    # ----------------------------------------
+
+    if ! sbx exec "$name" bash -c "command -v open-terminal >/dev/null 2>&1"; then
+        warning "Installing OpenTerminal for $name..."
+        if ! sbx exec "$name" bash -c \
+            "python3 -m pip install --upgrade open-terminal --break-system-packages"; then
+            error "OpenTerminal installation failed for $name."
+            continue
+        fi
+        success "OpenTerminal installed for $name."
+    fi
 
     # ----------------------------------------
     # Construct OpenTerminal launch command

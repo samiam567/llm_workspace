@@ -7,3 +7,4 @@ sandboxes.json
 *workspace*/
 litellm/chatgpt/
 logs/
+ml-cache/

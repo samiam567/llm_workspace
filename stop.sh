@@ -54,6 +54,9 @@ while IFS= read -r session; do
 
 done <<< "$matching_sessions"
 
+
+
+
 echo
 echo "=========================================="
 echo "All OpenTerminal and GUI sessions stopped."
