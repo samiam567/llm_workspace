@@ -22,20 +22,48 @@ services:
     #           count: 1
     #           capabilities: [gpu]
 
+  hermes:
+    image: nousresearch/hermes-agent:latest
+    container_name: hermes
+    restart: unless-stopped
+    command: ["gateway", "run"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:8642:8642"
+    env_file:
+      - .env
+    environment:
+      # Route Hermes's LLM calls to vram-router
+      - OPENAI_BASE_URL=${VRAM_ROUTER_URL:-http://vram-router:8080/v1}
+      - OPENAI_API_KEY=${ROUTER_API_KEY:-not-needed}
+
+      # Expose Hermes's OpenAI-compatible API server to voice-assistant
+      - API_SERVER_ENABLED=true
+      - API_SERVER_HOST=0.0.0.0
+      - API_SERVER_PORT=8642
+      - API_SERVER_KEY=${HERMES_API_KEY}
+    volumes:
+      - ./hermes_data:/opt/data
+      - ./api_server_openai_routes.py:/opt/hermes/gateway/platforms/api_server_openai_routes.py:ro
+      - ./opencode_workspace:/home/apun1/llm_workspace/opencode_workspace:ro # optional, mount your code workspace for Hermes to access
+    # networks:
+    #   - ai-net
+
   voice-assistant:
     build: ./voice-assistant
     container_name: voice-assistant
     restart: unless-stopped
     depends_on:
       - speaches
+      - hermes
     env_file:
       - .env
     environment:
-      # Points directly to vram-router over the shared Docker network
-      - LLM_BASE_URL=${VRAM_ROUTER_URL:-http://vram-router:8080/v1}
-      # Reuses your existing key from .env (adjust var name if yours differs)
-      - LLM_API_KEY=${OPENAI_API_KEY:-${ROUTER_API_KEY:-not-needed}}
-      - LLM_MODEL=${VOICE_LLM_MODEL:-default}
+      # Points to Hermes's OpenAI-compatible API server
+      - LLM_BASE_URL=http://hermes:8642/v1
+      - LLM_API_KEY=${HERMES_API_KEY}
+      - LLM_MODEL=hermes-agent
 
       - SPEACHES_URL=http://speaches:8000
       - STT_MODEL=Systran/faster-distil-whisper-small.en
@@ -43,7 +71,6 @@ services:
       - TTS_VOICE=af_heart
       - WAKE_WORD=hey_jarvis
       - WAKE_THRESHOLD=0.5
-      - LLM_MODEL=qwen-4-35B
 
       # --- Audio Passthrough ---
       # Option A (WSL2 / WSLg): leave PULSE_SERVER below uncommented
@@ -63,6 +90,7 @@ services:
 
 volumes:
   speaches-cache:
+  hermes-data:
 
 # networks:
 #   ai-net:

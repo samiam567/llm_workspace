@@ -8,3 +8,5 @@ sandboxes.json
 litellm/chatgpt/
 logs/
 ml-cache/
+hermes_data/
+__pycache__/

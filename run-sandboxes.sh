@@ -4,7 +4,7 @@
 # OpenTerminal Multi-Sandbox Manager
 # WSL2 / Native Ubuntu
 # Detached tmux sessions
-# Configurable sandbox port publishing & GUI
+# Configurable sandbox port publishing, MCP & GUI
 # ============================================
 
 set -uo pipefail
@@ -121,11 +121,15 @@ reconcile_sandbox_ports() {
         )
 
         # Also handle tabular output like: 0.0.0.0  6080  6080  tcp4
-        awk '
-            NF >= 3 && $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
-                printf "%s:%s:%s\n", $1, $2, $3
-            }
-        ' <<< "$line"
+        while IFS= read -r m; do
+            [[ -n "$m" ]] && existing_mappings+=("$m")
+        done < <(
+            awk '
+                NF >= 3 && $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
+                    printf "%s:%s:%s\n", $1, $2, $3
+                }
+            ' <<< "$line"
+        )
     done <<< "$port_list_output"
 
     local existing desired
@@ -133,8 +137,8 @@ reconcile_sandbox_ports() {
         local ex_ip ex_host ex_sbx
         IFS=':' read -r ex_ip ex_host ex_sbx <<< "$existing"
 
-        # Only manage ports targeting 8000 (OpenTerminal) or 6080 (noVNC).
-        if [[ "$ex_sbx" != "8000" && "$ex_sbx" != "6080" ]]; then
+        # Only manage ports targeting 8000 (OpenTerminal), 8001 (MCP), or 6080 (noVNC).
+        if [[ "$ex_sbx" != "8000" && "$ex_sbx" != "8001" && "$ex_sbx" != "6080" ]]; then
             continue
         fi
 
@@ -227,7 +231,7 @@ if [[ "$enabled_count" -eq 0 ]]; then
 fi
 
 # --------------------------------------------
-# Validate unique names, OpenTerminal ports, and GUI bindings
+# Validate unique names, OpenTerminal, MCP, and GUI bindings
 # --------------------------------------------
 
 names=$(jq -c '[.sandboxes[] | select(.enabled == true) | ."sandbox-name"]' "$CONFIG_FILE")
@@ -238,6 +242,19 @@ ports=$(jq -c '[.sandboxes[] | select(.enabled == true) | ."sandbox-port"]' "$CO
 
 [[ $(jq 'unique | length' <<< "$ports") -eq "$enabled_count" ]] ||
     fail "Duplicate OpenTerminal ports detected."
+
+mcp_bindings=$(jq -c '
+    [
+      .sandboxes[]
+      | select(.enabled == true)
+      | select((."mcp-enabled" // ."mcp" // false) == true)
+      | ((."mcp-host" // ."mcp-bind" // "0.0.0.0") + ":" + ((."mcp-port" // 8001) | tostring))
+    ]
+' "$CONFIG_FILE")
+mcp_bindings_count=$(jq 'length' <<< "$mcp_bindings")
+
+[[ $(jq 'unique | length' <<< "$mcp_bindings") -eq "$mcp_bindings_count" ]] ||
+    fail "Duplicate MCP host:port bindings detected across enabled MCP sandboxes."
 
 gui_bindings=$(jq -c '
     [
@@ -285,6 +302,11 @@ for sandbox in "${sandboxes[@]}"; do
     workspace=$(jq -r '."sandbox-workspace-folder" // empty' <<< "$sandbox")
     api_key=$(jq -r '."sandbox-api-key" // empty' <<< "$sandbox")
     port=$(jq -r '."sandbox-port" // empty' <<< "$sandbox")
+
+    mcp_enabled=$(jq -r '(."mcp-enabled" // ."mcp" // false)' <<< "$sandbox")
+    mcp_host=$(jq -r '(."mcp-host" // ."mcp-bind" // "0.0.0.0")' <<< "$sandbox")
+    mcp_port=$(jq -r '."mcp-port" // empty' <<< "$sandbox")
+
     gui_enabled=$(jq -r '(."gui-enabled" // ."gui" // false)' <<< "$sandbox")
     gui_host=$(jq -r '(."gui-host" // ."gui-bind" // "127.0.0.1")' <<< "$sandbox")
     gui_port=$(jq -r '."gui-port" // empty' <<< "$sandbox")
@@ -292,6 +314,10 @@ for sandbox in "${sandboxes[@]}"; do
 
     root_size=$(jq -r '."sandbox-root-size" // empty' <<< "$sandbox")
     docker_size=$(jq -r '."sandbox-docker-size" // empty' <<< "$sandbox")
+
+    if [[ "$mcp_enabled" == "true" && -z "$mcp_port" ]]; then
+        mcp_port="8001"
+    fi
 
     if [[ "$gui_enabled" == "true" && -z "$gui_port" ]]; then
         gui_port="6080"
@@ -302,6 +328,10 @@ for sandbox in "${sandboxes[@]}"; do
     info "Processing sandbox: $name"
     echo "Workspace: $workspace"
     echo "OpenTerminal host port: $port"
+    echo "MCP enabled: $mcp_enabled"
+    if [[ "$mcp_enabled" == "true" ]]; then
+        echo "MCP bind: $mcp_host:$mcp_port"
+    fi
     echo "GUI enabled: $gui_enabled"
     if [[ "$gui_enabled" == "true" ]]; then
         echo "GUI (noVNC) bind: $gui_host:$gui_port"
@@ -330,6 +360,22 @@ for sandbox in "${sandboxes[@]}"; do
     if [[ ! "$name" =~ ^[a-zA-Z0-9_-]+$ ]]; then
         error "Invalid sandbox name: $name"
         continue
+    fi
+
+    if [[ "$mcp_enabled" != "true" && "$mcp_enabled" != "false" ]]; then
+        error "Invalid mcp flag for $name (must be true or false). Skipping."
+        continue
+    fi
+
+    if [[ "$mcp_enabled" == "true" ]]; then
+        if ! valid_ipv4 "$mcp_host"; then
+            error "Invalid mcp-host ($mcp_host) for $name. Skipping."
+            continue
+        fi
+        if ! valid_port "$mcp_port"; then
+            error "Invalid mcp-port ($mcp_port) for $name. Skipping."
+            continue
+        fi
     fi
 
     if [[ "$gui_enabled" != "true" && "$gui_enabled" != "false" ]]; then
@@ -432,6 +478,12 @@ for sandbox in "${sandboxes[@]}"; do
     publish_ports=(
         "0.0.0.0:$port:8000"
     )
+
+    if [[ "$mcp_enabled" == "true" ]]; then
+        publish_ports+=(
+            "$mcp_host:$mcp_port:8001"
+        )
+    fi
 
     if [[ "$gui_enabled" == "true" ]]; then
         publish_ports+=(
@@ -550,17 +602,29 @@ for sandbox in "${sandboxes[@]}"; do
     fi
 
     # ----------------------------------------
-    # Ensure OpenTerminal is installed
+    # Ensure OpenTerminal (and MCP extras) are installed
     # ----------------------------------------
 
     if ! sbx exec "$name" bash -c "command -v open-terminal >/dev/null 2>&1"; then
         warning "Installing OpenTerminal for $name..."
+        pkg="open-terminal"
+        [[ "$mcp_enabled" == "true" ]] && pkg="open-terminal[mcp]"
         if ! sbx exec "$name" bash -c \
-            "python3 -m pip install --upgrade open-terminal --break-system-packages"; then
+            "python3 -m pip install --upgrade '$pkg' --break-system-packages"; then
             error "OpenTerminal installation failed for $name."
             continue
         fi
         success "OpenTerminal installed for $name."
+    elif [[ "$mcp_enabled" == "true" ]]; then
+        if ! sbx exec "$name" bash -c "python3 -c 'import fastmcp' >/dev/null 2>&1"; then
+            warning "Installing OpenTerminal MCP extras for $name..."
+            if ! sbx exec "$name" bash -c \
+                "python3 -m pip install --upgrade 'open-terminal[mcp]' --break-system-packages"; then
+                error "OpenTerminal MCP installation failed for $name."
+                continue
+            fi
+            success "OpenTerminal MCP extras installed for $name."
+        fi
     fi
 
     # ----------------------------------------
@@ -620,6 +684,66 @@ for sandbox in "${sandboxes[@]}"; do
     fi
 
     info "Endpoint: http://localhost:$port"
+
+    # ----------------------------------------
+    # MCP tmux session when mcp-enabled=true
+    # ----------------------------------------
+
+    if [[ "$mcp_enabled" == "true" ]]; then
+
+        mcp_command="KEY=\$(printf '%s' '$encoded_key' | base64 -d); export OPEN_TERMINAL_API_KEY=\"\$KEY\"; umask 077; printf 'api_key = \"%s\"\n' \"\$KEY\" > /tmp/open-terminal-mcp.toml; exec open-terminal mcp --transport streamable-http --host 0.0.0.0 --port 8001 --config /tmp/open-terminal-mcp.toml"
+        
+        printf -v mcp_launch_command \
+            'exec sbx run --name %q -- bash -lc %q' \
+            "$name" "$mcp_command"
+
+        mcp_session="mcp-$name"
+
+        if tmux has-session -t "=$mcp_session" 2>/dev/null; then
+
+            mcp_pane_dead=$(tmux display-message -p \
+                -t "=$mcp_session:0.0" '#{pane_dead}' 2>/dev/null || echo 1)
+
+            if [[ "$mcp_pane_dead" == "1" ]]; then
+
+                warning "Restarting stopped MCP session: $name"
+
+                if ! tmux respawn-pane -k \
+                    -t "=$mcp_session:0.0" "$mcp_launch_command"; then
+                    error "Unable to restart MCP session: $mcp_session"
+                    continue
+                fi
+
+            else
+                success "MCP server already running: $name"
+                info "MCP Session: $mcp_session"
+            fi
+
+        else
+
+            info "Creating MCP tmux session: $mcp_session"
+
+            if ! tmux new-session -d \
+                -s "$mcp_session" \
+                -n mcp \
+                "$mcp_launch_command"; then
+
+                error "Unable to create MCP tmux session: $mcp_session"
+                continue
+            fi
+
+            success "MCP session started."
+            info "MCP Session: $mcp_session"
+
+        fi
+
+        if [[ "$mcp_host" == "0.0.0.0" ]]; then
+            info "MCP Endpoint: http://localhost:$mcp_port/mcp (listening on all interfaces)"
+        else
+            info "MCP Endpoint: http://$mcp_host:$mcp_port/mcp"
+        fi
+
+    fi
 
     # ----------------------------------------
     # GUI (noVNC) tmux session when gui=true
@@ -723,6 +847,12 @@ tmux list-sessions -F '#{session_name}' 2>/dev/null |
     grep '^openterminal-' || true
 
 echo
+info "MCP tmux sessions:"
+
+tmux list-sessions -F '#{session_name}' 2>/dev/null |
+    grep '^mcp-' || true
+
+echo
 info "GUI tmux sessions:"
 
 tmux list-sessions -F '#{session_name}' 2>/dev/null |
@@ -731,6 +861,7 @@ tmux list-sessions -F '#{session_name}' 2>/dev/null |
 echo
 info "Attach to a session:"
 echo "tmux attach -t openterminal-SANDBOX_NAME"
+echo "tmux attach -t mcp-SANDBOX_NAME"
 echo "tmux attach -t gui-SANDBOX_NAME"
 
 echo
