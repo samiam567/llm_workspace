@@ -1,0 +1,71 @@
+services:
+  speaches:
+    image: ghcr.io/speaches-ai/speaches:latest-cpu
+    container_name: speaches
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - ENABLE_UI=false
+      - STT_MODEL_TTL=300
+      - TTS_MODEL_TTL=300
+    volumes:
+      - speaches-cache:/home/ubuntu/.cache/huggingface
+    # networks:
+    #   - ai-net
+    # Uncomment below and switch image to :latest-cuda if you want GPU STT/TTS instead
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+  voice-assistant:
+    build: ./voice-assistant
+    container_name: voice-assistant
+    restart: unless-stopped
+    depends_on:
+      - speaches
+    env_file:
+      - .env
+    environment:
+      # Points directly to vram-router over the shared Docker network
+      - LLM_BASE_URL=${VRAM_ROUTER_URL:-http://vram-router:8080/v1}
+      # Reuses your existing key from .env (adjust var name if yours differs)
+      - LLM_API_KEY=${OPENAI_API_KEY:-${ROUTER_API_KEY:-not-needed}}
+      - LLM_MODEL=${VOICE_LLM_MODEL:-default}
+
+      - SPEACHES_URL=http://speaches:8000
+      - STT_MODEL=Systran/faster-distil-whisper-small.en
+      - TTS_MODEL=speaches-ai/Kokoro-82M-v1.0-ONNX
+      - TTS_VOICE=af_heart
+      - WAKE_WORD=hey_jarvis
+      - WAKE_THRESHOLD=0.5
+      - LLM_MODEL=qwen-4-35B
+
+      # --- Audio Passthrough ---
+      # Option A (WSL2 / WSLg): leave PULSE_SERVER below uncommented
+      - PULSE_SERVER=unix:/mnt/wslg/PulseServer
+      # Option B (Native Linux PipeWire/PulseAudio): swap to:
+      # - PULSE_SERVER=unix:/run/user/1000/pulse/native
+    volumes:
+      # Option A (WSL2 / WSLg)
+      - /mnt/wslg/PulseServer:/mnt/wslg/PulseServer
+      # Option B (Native Linux): comment out WSLg above and uncomment below
+      # - /run/user/1000/pulse:/run/user/1000/pulse
+    # Option C (Native Linux direct ALSA without Pulse/PipeWire):
+    # devices:
+    #   - /dev/snd:/dev/snd
+    # networks:
+    #   - ai-net
+
+volumes:
+  speaches-cache:
+
+# networks:
+#   ai-net:
+#     external: true
+#     # Change `name:` to match your existing compose network (check via `docker network ls`)
+#     name: ai-net
